@@ -47,8 +47,8 @@ class PPOExtension(PPOAgent):
         super(PPOAgent, self).__init__(config)
         self.device = self.cfg.device
         self.policy = Policy(self.observation_space_dim, self.action_space_dim, self.env).to(self.device)
-        self.lr = self.cfg.lr
-        self.optimizer = torch.optim.Adam(self.policy.parameters(), lr=float(self.lr))
+        self.lr = float(self.cfg.lr)
+        self.optimizer = torch.optim.Adam(self.policy.parameters(), lr=float(self.lr * 0.5)) # half lr  
         self.batch_size = self.cfg.batch_size
         self.gamma = self.cfg.gamma
         self.tau = self.cfg.tau
@@ -163,7 +163,8 @@ class PPOExtension(PPOAgent):
         # 5. Extend to Dual-Clip PPO by applying the dual clipping rule for A < 0.
         # 6. Add value loss and entropy regularization.
         # 7. Combine into total loss, backpropagate, and update parameters.
-        c = 1.5
+        c = 1.25
+        self.clip = 0.1  # if allowed (or pass via config)
         action_dists, values = self.policy(states)
         values = values.squeeze()
         new_action_probs = action_dists.log_prob(actions)
@@ -174,6 +175,7 @@ class PPOExtension(PPOAgent):
         advantages -= advantages.mean()
         advantages /= advantages.std()+1e-8
         advantages = advantages.detach()
+        advantages = torch.clamp(advantages, -5.0, 5.0)  # optional to prevent extreme advs
         L_clip = torch.min(ratio*advantages, clipped_ratio*advantages)
         neg_mask = (advantages < 0)
         L_dual = torch.where(neg_mask, torch.max(L_clip, c * advantages), L_clip)
@@ -183,7 +185,15 @@ class PPOExtension(PPOAgent):
         L_dual = -(L_dual.mean())
         entropy = action_dists.entropy().mean()
         
-        loss = L_dual + 0.5*value_loss - 0.01*entropy
+        with torch.no_grad():
+            values_old = values.clone()
+
+        value_pred_clipped = values_old + (values - values_old).clamp(-self.clip, self.clip)
+        value_loss_unclipped = (values - targets).pow(2)
+        value_loss_clipped = (value_pred_clipped - targets).pow(2)
+        value_loss = 0.5 * torch.max(value_loss_unclipped, value_loss_clipped).mean()
+
+        loss = L_dual + 0.5 * value_loss - 0.03 * entropy
         # Hellinger regularizer (requires stored behavior params aligned with batch indices)
         if self.hellinger_coef > 0.0 and self.behav_means is not None:
             # states/actions in this function are batched; align by index positions
@@ -202,6 +212,7 @@ class PPOExtension(PPOAgent):
 
         self.optimizer.zero_grad()
         loss.backward()
+        torch.nn.utils.clip_grad_norm_(self.policy.parameters(), max_norm=0.5)
         self.optimizer.step()
         # ===== YOUR CODE ENDS HERE =====
 
