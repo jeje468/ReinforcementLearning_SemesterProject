@@ -96,7 +96,6 @@ class Policy(torch.nn.Module):
         c = F.relu(self.fc2_c(c))
         x_c = self.fc3_c(c)
         logstd = self.actor_logstd
-        # make sure logstd has compatible dimensions with action_mean
         action_logstd = logstd
         if action_mean.dim() > logstd.dim():
             for _ in range(action_mean.dim() - logstd.dim()):

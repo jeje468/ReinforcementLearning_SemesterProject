@@ -24,7 +24,6 @@ import numpy as np
 import torch.nn.functional as F
 import time
 
-
 class PPOExtension(PPOAgent):
     def __init__(self, config=None):
         super(PPOAgent, self).__init__(config)
@@ -44,12 +43,13 @@ class PPOExtension(PPOAgent):
 
     def update_policy(self):
         """Perform multiple PPO updates over collected rollouts."""
-        self.states = torch.stack(self.states)
-        self.actions = torch.stack(self.actions)
-        self.next_states = torch.stack(self.next_states)
-        self.rewards = torch.stack(self.rewards).squeeze()
-        self.dones = torch.stack(self.dones).squeeze()
-        self.action_log_probs = torch.stack(self.action_log_probs).squeeze()
+        # Stack collected trajectories and move to device for policy
+        self.states = torch.stack(self.states).to(self.device)
+        self.actions = torch.stack(self.actions).to(self.device)
+        self.next_states = torch.stack(self.next_states).to(self.device)
+        self.rewards = torch.stack(self.rewards).squeeze().to(self.device)
+        self.dones = torch.stack(self.dones).squeeze().to(self.device)
+        self.action_log_probs = torch.stack(self.action_log_probs).squeeze().to(self.device)
 
         for e in range(self.epochs):
             self.ppo_epoch()
@@ -73,21 +73,24 @@ class PPOExtension(PPOAgent):
         # 2. Compute δ_t = r_t + γ * V(s_{t+1}) * (1 - done_t) - V(s_t)
         # 3. Compute GAE recursively backwards in time.
         # 4. Return torch.Tensor of reversed returns.
-        returns = []
+        # Vectorized GAE computation (backwards) - more numerically stable
         with torch.no_grad():
             _, values = self.policy(self.states)
             _, next_values = self.policy(self.next_states)
             values = values.squeeze()
             next_values = next_values.squeeze()
-        gae = torch.tensor(0.0, device=self.device)
-        timesteps = len(self.rewards)
-        for t in range(timesteps-1, -1, -1):
-            delta = self.rewards[t] + self.gamma * next_values[t] * (1 - self.dones[t]) - values[t]
-            gae = delta + self.gamma * self.tau * (1 - self.dones[t]) * gae
-            returns.append(gae + values[t])
 
-        returns = list(reversed(returns))
-        returns = torch.stack(returns).squeeze()
+        gae = torch.zeros_like(values, device=self.device)
+        returns = torch.zeros_like(values, device=self.device)
+        last_gae = 0.0
+        timesteps = values.shape[0]
+        for t in range(timesteps - 1, -1, -1):
+            mask = 1.0 - self.dones[t]
+            delta = self.rewards[t] + self.gamma * next_values[t] * mask - values[t]
+            last_gae = delta + self.gamma * self.tau * mask * last_gae
+            gae[t] = last_gae
+            returns[t] = gae[t] + values[t]
+
         return returns
         # ===== YOUR CODE ENDS HERE =====
 
@@ -101,18 +104,19 @@ class PPOExtension(PPOAgent):
         # 2. Randomly sample batches of size self.batch_size.
         # 3. For each batch, call self.ppo_update().
         # 4. Remove used indices until none remain.
-        indices = list(range(len(self.states)))
+        # Create shuffled mini-batches from collected rollout
+        N = self.states.shape[0]
         returns = self.compute_returns()
-        while len(indices) >= self.batch_size:
-            batch_indices = np.random.choice(indices, self.batch_size,
-                    replace=False)
-
-            self.ppo_update(self.states[batch_indices], self.actions[batch_indices],
-                self.rewards[batch_indices], self.next_states[batch_indices],
-                self.dones[batch_indices], self.action_log_probs[batch_indices],
-                returns[batch_indices])
-
-            indices = [i for i in indices if i not in batch_indices]
+        perm = np.random.permutation(N)
+        start = 0
+        while start < N:
+            end = min(start + self.batch_size, N)
+            batch_idx = perm[start:end]
+            self.ppo_update(self.states[batch_idx], self.actions[batch_idx],
+                            self.rewards[batch_idx], self.next_states[batch_idx],
+                            self.dones[batch_idx], self.action_log_probs[batch_idx],
+                            returns[batch_idx])
+            start = end
         # ===== YOUR CODE ENDS HERE =====
 
     def ppo_update(self, states, actions, rewards, next_states, dones, old_log_probs, targets):
@@ -135,29 +139,65 @@ class PPOExtension(PPOAgent):
         # 5. Extend to Dual-Clip PPO by applying the dual clipping rule for A < 0.
         # 6. Add value loss and entropy regularization.
         # 7. Combine into total loss, backpropagate, and update parameters.
-        c = 1.5
+        # Dual-clip hyperparameters could be made configurable via cfg
+        if not hasattr(self, '_dual_clip_step'):
+            self._dual_clip_step = 0
+            self._dual_clip_start = getattr(self.cfg, 'dual_clip_start', 1.5)
+            self._dual_clip_min = getattr(self.cfg, 'dual_clip_min', 1.0)
+            self._dual_clip_decay = getattr(self.cfg, 'dual_clip_decay', 0.999)
+
+        c = max(self._dual_clip_min, self._dual_clip_start * (self._dual_clip_decay ** self._dual_clip_step))
+        self._dual_clip_step += 1
+
         action_dists, values = self.policy(states)
         values = values.squeeze()
+        # Ensure shapes align: log_prob may return per-dim or per-sample values
         new_action_probs = action_dists.log_prob(actions)
+        # if log_prob has per-dimension values, reduce to scalar per-sample
+        if new_action_probs.dim() > 1:
+            new_action_probs = new_action_probs.sum(dim=-1)
+        if old_log_probs.dim() > 1:
+            old_log_probs = old_log_probs.sum(dim=-1)
         ratio = torch.exp(new_action_probs - old_log_probs)
         clipped_ratio = torch.clamp(ratio, 1-self.clip, 1+self.clip)
 
-        advantages = targets - values
-        advantages -= advantages.mean()
-        advantages /= advantages.std()+1e-8
-        advantages = advantages.detach()
-        L_clip = torch.min(ratio*advantages, clipped_ratio*advantages)
+        # Advantages (A = target - value)
+        advantages = (targets - values).detach()
+        # Normalize advantages for stability
+        adv_mean = advantages.mean()
+        adv_std = advantages.std(unbiased=False) + 1e-8
+        advantages = (advantages - adv_mean) / adv_std
+
+        # Clipped surrogate objective
+        surr1 = ratio * advantages
+        surr2 = clipped_ratio * advantages
+        L_clip = torch.min(surr1, surr2)
+
+        # Dual-clip: for negative advantages, ensure lower bound c*A
         neg_mask = (advantages < 0)
-        L_dual = torch.where(neg_mask, torch.max(L_clip, c * advantages), L_clip)
+        # broadcast c * advantages only where neg_mask true
+        dual_term = torch.where(neg_mask, torch.max(L_clip, c * advantages), L_clip)
 
+        # Value loss and entropy
         value_loss = F.smooth_l1_loss(values, targets, reduction="mean")
+        policy_loss = -dual_term.mean()
+        # entropy may be per-dim or per-sample; sum over event dim then mean over batch
+        entropy = action_dists.entropy()
+        if entropy.dim() > 1:
+            entropy = entropy.sum(dim=-1)
+        entropy = entropy.mean()
 
-        L_dual = -(L_dual.mean())
-        entropy = action_dists.entropy().mean()
-        loss = L_dual + 0.5*value_loss - 0.01*entropy
+        # Coefficients configurable via cfg (with defaults)
+        value_coeff = getattr(self.cfg, 'value_coeff', 0.5)
+        entropy_coeff = getattr(self.cfg, 'entropy_coeff', 0.01)
 
+        loss = policy_loss + value_coeff * value_loss - entropy_coeff * entropy
+
+        # Backprop with gradient clipping for stability
         self.optimizer.zero_grad()
         loss.backward()
+        max_grad_norm = getattr(self.cfg, 'max_grad_norm', 0.5)
+        torch.nn.utils.clip_grad_norm_(self.policy.parameters(), max_grad_norm)
         self.optimizer.step()
         # ===== YOUR CODE ENDS HERE =====
 
@@ -168,22 +208,48 @@ class PPOExtension(PPOAgent):
         # sample or take mean action depending on evaluation flag.
         # Return both the action and its log probability.
         x = torch.from_numpy(observation).float().to(self.device)
-        action_dist, _ = self.policy.forward(x)
+        # add batch dim
+        if x.dim() == 1:
+            x = x.unsqueeze(0)
+
+        action_dist, _ = self.policy(x)
         if evaluation:
-            action = action_dist.mean.detach()
+            action_t = action_dist.mean.detach()
         else:
-            action = action_dist.sample()
-        aprob = action_dist.log_prob(action)
-        return action, aprob
+            action_t = action_dist.sample()
+
+        # action_t has batch dim; squeeze and move to cpu numpy for env
+        action_t = action_t.squeeze(0)
+
+        aprob = action_dist.log_prob(action_t)
+        # if log_prob returns per-dim, reduce to scalar per-sample
+        if aprob.dim() > 0:
+            aprob = aprob.sum(dim=-1)
+
+        action_np = action_t.detach().cpu().numpy()
+        return action_np, aprob
         # ===== YOUR CODE ENDS HERE =====
 
     def store_outcome(self, state, action, next_state, reward, action_log_prob, done):
         """Store one transition into the buffer."""
         # ===== YOUR CODE STARTS HERE =====
         # Append each element (as torch.Tensor) to self.states, self.actions, etc.
+        # states/next_states are numpy arrays -> convert to tensors
         self.states.append(torch.from_numpy(state).float())
-        self.actions.append(action)
-        self.action_log_probs.append(action_log_prob.detach())
+        # action may be numpy array (from get_action) or torch.Tensor
+        if isinstance(action, np.ndarray):
+            self.actions.append(torch.from_numpy(action).float())
+        else:
+            # assume tensor
+            self.actions.append(action.detach().float())
+
+        # action_log_prob may be tensor
+        if isinstance(action_log_prob, torch.Tensor):
+            self.action_log_probs.append(action_log_prob.detach())
+        else:
+            # try to convert
+            self.action_log_probs.append(torch.tensor(action_log_prob).float())
+
         self.rewards.append(torch.Tensor([reward]).float())
         self.dones.append(torch.Tensor([done]))
         self.next_states.append(torch.from_numpy(next_state).float())
